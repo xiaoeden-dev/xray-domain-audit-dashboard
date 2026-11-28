@@ -34,8 +34,9 @@ The operator is responsible for determining what is lawful, giving required noti
 - A small Xray Core dispatcher patch that copies a successfully sniffed destination into the access-log message.
 - VLESS client identity from the Xray `email:` field.
 - A Python collector for the active access log and rotated/compressed archives.
-- SQLite storage with duplicate-event protection.
-- A searchable dashboard with client selection, destination search, date filters, timestamps, and periodic refresh.
+- SQLite storage with duplicate-event protection and persistent activity sessions.
+- Smart Sessions group matching events by client, inbound, and normalized destination; further activity joins the current session until a 60-second inactivity gap, while every original event remains available.
+- A searchable dashboard with separate session and raw-event views, client selection, destination search, date filters, timestamps, and periodic refresh.
 - Website favicon display with a text fallback (see the browser privacy note below).
 - systemd examples for the dashboard and 30-minute log rotation.
 - Read-only ACL examples for the collector account.
@@ -57,7 +58,7 @@ Xray access.log  ---- logrotate every 30 minutes
 Unprivileged Python collector (read-only log access)
     |
     v
-SQLite database
+SQLite raw events + activity sessions
     |
     v
 FastAPI + dashboard interface
@@ -77,6 +78,8 @@ Depending on what Xray writes and can identify, the reference collector stores:
 - the domain when sniffing identifies one, or the destination value available in the log;
 - TCP/UDP protocol and destination port when parseable;
 - inbound/routing tag when present.
+
+The dashboard groups matching events into sessions for the activity view. A session is keyed by client, inbound, and normalized destination; a gap longer than 60 seconds starts a new session. The raw-event view remains available, and the collector still keeps every distinct event.
 
 The reference collector does not store raw access-log lines or source IP addresses in its event table. It does not capture complete URLs, page paths, browser search terms, messages, passwords, or page contents. It does not decrypt HTTPS or inspect packet payloads.
 
