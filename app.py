@@ -28,6 +28,7 @@ SESSION_SECRET = os.getenv("SESSION_SECRET", "")
 SESSION_COOKIE = "xraydash_session"
 SESSION_MAX_AGE = 12 * 60 * 60
 POLL_SECONDS = 1.0
+SESSION_INACTIVITY_SECONDS = 60
 
 logging.basicConfig(
     level=logging.INFO,
@@ -93,8 +94,30 @@ def init_db() -> None:
                 size INTEGER NOT NULL,
                 mtime_ns INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client TEXT NOT NULL,
+                inbound TEXT,
+                destination_key TEXT NOT NULL,
+                domain TEXT,
+                destination TEXT NOT NULL,
+                destination_kind TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                port INTEGER,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                event_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_sessions_client_last_seen ON sessions(client, last_seen DESC);
+            CREATE INDEX IF NOT EXISTS idx_sessions_destination ON sessions(destination_key);
+            CREATE TABLE IF NOT EXISTS event_sessions (
+                event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_event_sessions_session ON event_sessions(session_id, event_id);
             """
         )
+        backfill_sessions(conn)
 
 
 def get_state(conn: sqlite3.Connection, key: str) -> str | None:
@@ -187,7 +210,80 @@ def insert_line(conn: sqlite3.Connection, raw_line: str) -> bool:
         """,
         event,
     )
-    return cursor.rowcount > 0
+    inserted = cursor.rowcount > 0
+    if inserted:
+        attach_event_to_session(conn, event, int(cursor.lastrowid))
+    return inserted
+
+
+def normalized_destination(event: dict[str, Any]) -> str:
+    value = event.get("domain") or event.get("destination") or ""
+    return str(value).strip().rstrip(".").lower()
+
+
+def attach_event_to_session(conn: sqlite3.Connection, event: dict[str, Any], event_id: int) -> None:
+    timestamp = str(event["timestamp_utc"])
+    destination_key = normalized_destination(event) or "unknown"
+    row = conn.execute(
+        """
+        SELECT id, domain, destination_kind
+        FROM sessions
+        WHERE client = ? AND inbound IS ? AND destination_key = ?
+          AND last_seen <= ?
+          AND (julianday(?) - julianday(last_seen)) * 86400.0 <= ?
+        ORDER BY last_seen DESC, id DESC
+        LIMIT 1
+        """,
+        (event["client"], event.get("inbound"), destination_key, timestamp,
+         timestamp, SESSION_INACTIVITY_SECONDS),
+    ).fetchone()
+
+    if row:
+        session_id = int(row["id"])
+        domain = row["domain"] or event.get("domain")
+        destination_kind = "domain" if domain else row["destination_kind"]
+        conn.execute(
+            """
+            UPDATE sessions
+            SET last_seen = ?, event_count = event_count + 1,
+                domain = ?, destination_kind = ?
+            WHERE id = ?
+            """,
+            (timestamp, domain, destination_kind, session_id),
+        )
+    else:
+        cursor = conn.execute(
+            """
+            INSERT INTO sessions
+            (client, inbound, destination_key, domain, destination, destination_kind,
+             protocol, port, first_seen, last_seen, event_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            """,
+            (event["client"], event.get("inbound"), destination_key, event.get("domain"),
+             event["destination"], event["destination_kind"], event["protocol"],
+             event.get("port"), timestamp, timestamp),
+        )
+        session_id = int(cursor.lastrowid)
+
+    conn.execute(
+        "INSERT OR IGNORE INTO event_sessions(event_id, session_id) VALUES(?, ?)",
+        (event_id, session_id),
+    )
+
+
+def backfill_sessions(conn: sqlite3.Connection) -> None:
+    rows = conn.execute(
+        """
+        SELECT e.id, e.timestamp_utc, e.client, e.domain, e.destination,
+               e.destination_kind, e.protocol, e.port, e.inbound
+        FROM events e
+        LEFT JOIN event_sessions es ON es.event_id = e.id
+        WHERE es.event_id IS NULL
+        ORDER BY e.timestamp_utc, e.id
+        """
+    ).fetchall()
+    for row in rows:
+        attach_event_to_session(conn, dict(row), int(row["id"]))
 
 
 def open_log_text(path: Path):
@@ -451,6 +547,78 @@ async def events(
             [*params, limit, offset],
         ).fetchall()
     return {"total": total, "items": [dict(row) for row in rows], "limit": limit, "offset": offset}
+
+
+@app.get("/api/sessions")
+async def sessions(
+    request: Request,
+    client: str = "",
+    q: str = "",
+    from_utc: str = "",
+    to_utc: str = "",
+    limit: int = 50,
+    offset: int = 0,
+):
+    require_auth(request)
+    limit = max(1, min(limit, 100))
+    offset = max(0, offset)
+    clauses: list[str] = []
+    params: list[Any] = []
+    if client and client != "__all__":
+        clauses.append("client = ?")
+        params.append(client)
+    if q:
+        clauses.append("(domain LIKE ? ESCAPE '\\' OR destination LIKE ? ESCAPE '\\')")
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        params.extend([f"%{escaped}%", f"%{escaped}%"])
+    if from_utc:
+        clauses.append("last_seen >= ?")
+        params.append(from_utc)
+    if to_utc:
+        clauses.append("first_seen < ?")
+        params.append(to_utc)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+
+    with db_session() as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM sessions{where}", params).fetchone()[0]
+        rows = conn.execute(
+            "SELECT id, client, inbound, domain, destination, destination_kind, protocol, "
+            "port, first_seen, last_seen, event_count FROM sessions"
+            f"{where} ORDER BY last_seen DESC, id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+
+    now = datetime.now(timezone.utc)
+    items = []
+    for row in rows:
+        item = dict(row)
+        last_seen = datetime.fromisoformat(str(item["last_seen"]).replace("Z", "+00:00"))
+        item["active"] = (now - last_seen).total_seconds() <= SESSION_INACTIVITY_SECONDS
+        items.append(item)
+    return {"total": total, "items": items, "limit": limit, "offset": offset}
+
+
+@app.get("/api/sessions/{session_id}/events")
+async def session_events(session_id: int, request: Request, limit: int = 100):
+    require_auth(request)
+    limit = max(1, min(limit, 500))
+    with db_session() as conn:
+        exists = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if exists is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        rows = conn.execute(
+            """
+            SELECT e.id, e.timestamp_utc, e.client, e.domain, e.destination,
+                   e.destination_kind, e.protocol, e.port, e.inbound
+            FROM events e
+            JOIN event_sessions es ON es.event_id = e.id
+            WHERE es.session_id = ?
+            ORDER BY e.timestamp_utc, e.id
+            LIMIT ?
+            """,
+            (session_id, limit),
+        ).fetchall()
+    return {"items": [dict(row) for row in rows], "limit": limit}
 
 
 @app.get("/healthz")
